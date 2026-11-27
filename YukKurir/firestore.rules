@@ -1,0 +1,120 @@
+rules_version = '2';
+
+// =====================================================================================
+//  Aturan keamanan Firestore untuk YUK KURIR (Pelanggan + Mitra).
+//
+//  Cara pasang: Firebase Console > Firestore Database > tab Rules > tempel seluruh isi file
+//  ini > Publish.
+//
+//  CATATAN PENTING (tahap prototipe):
+//  Saldo dompet, penyelesaian pesanan, dan pembagian pendapatan dihitung di dalam aplikasi
+//  (tanpa Cloud Functions, supaya bisa dipakai di paket Firebase gratis). Artinya pengguna
+//  yang paham teknis masih bisa mengubah saldonya sendiri. Sebelum dipakai dengan uang
+//  sungguhan, pindahkan logika saldo/penyelesaian ke Cloud Functions lalu tutup penulisan
+//  langsung ke `wallets` dan status order dari klien. Lihat docs/ARCHITECTURE.md.
+// =====================================================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(uid) {
+      return signedIn() && request.auth.uid == uid;
+    }
+
+    // ---------------------------------------------------------------- konfigurasi
+    // Hanya dibaca aplikasi. Ubah lewat Firebase Console.
+    // Contoh dokumen config/app: { autoApproveDrivers: true }  (mode uji: kurir langsung disetujui)
+    match /config/{docId} {
+      allow read: if signedIn();
+      allow write: if false;
+    }
+
+    // ---------------------------------------------------------------- akun pengguna
+    match /users/{uid} {
+      allow read: if isOwner(uid);
+      allow create: if isOwner(uid)
+                    && request.resource.data.role in ['customer', 'driver'];
+      // jenis akun tidak boleh diganti setelah dibuat
+      allow update: if isOwner(uid)
+                    && request.resource.data.role == resource.data.role;
+      allow delete: if false;
+    }
+
+    // ---------------------------------------------------------------- profil kurir
+    match /drivers/{uid} {
+      // pelanggan perlu melihat kurir online di sekitar; dokumen foto disimpan terpisah
+      allow read: if signedIn();
+
+      // pendaftaran: hanya boleh dimulai sebagai "incomplete" atau "pending"
+      allow create: if isOwner(uid)
+                    && request.resource.data.status in ['incomplete', 'pending'];
+
+      allow update: if
+        // (a) pemilik mengubah data biasa (online, lokasi, kendaraan, sibuk) tanpa ganti status
+        //     dan tanpa menyentuh rating
+        (isOwner(uid)
+          && request.resource.data.status == resource.data.status
+          && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['ratingSum', 'ratingCount']))
+        // (b) kirim / kirim ulang pendaftaran
+        || (isOwner(uid)
+          && request.resource.data.status == 'pending'
+          && resource.data.status in ['incomplete', 'rejected']
+          && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['ratingSum', 'ratingCount']))
+        // (c) mode uji: setujui otomatis jika config/app.autoApproveDrivers = true
+        || (isOwner(uid)
+          && resource.data.status == 'pending'
+          && request.resource.data.status == 'approved'
+          && exists(/databases/$(database)/documents/config/app)
+          && get(/databases/$(database)/documents/config/app).data.get('autoApproveDrivers', false) == true)
+        // (d) pelanggan memberi rating: hanya dua kolom ini yang boleh berubah
+        || (signedIn()
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['ratingSum', 'ratingCount']));
+
+      allow delete: if false;
+    }
+
+    // ---------------------------------------------------------------- foto KTP/SIM/kendaraan/selfie
+    // Hanya pemilik (dan admin lewat Firebase Console) yang bisa membaca.
+    match /driverDocs/{uid} {
+      allow read, write: if isOwner(uid);
+    }
+
+    // ---------------------------------------------------------------- dompet
+    match /wallets/{uid} {
+      allow read, write: if isOwner(uid);
+
+      match /transactions/{txId} {
+        allow read, create: if isOwner(uid);
+        allow update, delete: if false;
+      }
+    }
+
+    // ---------------------------------------------------------------- pesanan
+    match /orders/{orderId} {
+      // pelanggan pemilik, kurir yang mengambil, atau kurir yang sedang melihat tawaran
+      allow read: if signedIn() && (
+        resource.data.customerId == request.auth.uid
+        || resource.data.get('driverId', null) == request.auth.uid
+        || resource.data.status == 'searching'
+      );
+
+      allow create: if signedIn()
+                    && request.resource.data.customerId == request.auth.uid
+                    && request.resource.data.status == 'searching';
+
+      allow update: if signedIn() && (
+        resource.data.customerId == request.auth.uid
+        || resource.data.get('driverId', null) == request.auth.uid
+        // kurir mengambil order yang masih dicari (transaksi di aplikasi memastikan hanya satu pemenang)
+        || (resource.data.status == 'searching'
+            && request.resource.data.get('driverId', null) == request.auth.uid)
+      );
+
+      allow delete: if false;
+    }
+  }
+}
